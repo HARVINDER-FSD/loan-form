@@ -74,9 +74,34 @@ if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
   });
 }
 
-// Send email function: Supports Brevo API (over HTTPS, works on Render) with Nodemailer fallback
+// Send email function: Supports Resend API, Brevo API, and Nodemailer fallback
 async function sendEmailNotification({ to, toName, subject, text, html }) {
-  // If Brevo API key is available, use Brevo REST API (Port 443 HTTPS - NEVER blocked on Render)
+  // 1. If Resend API key is available, use Resend REST API (Port 443 HTTPS)
+  if (process.env.RESEND_API_KEY) {
+    const fromEmail = process.env.RESEND_FROM_EMAIL || 'Loan Hub <onboarding@resend.dev>';
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [to],
+        subject: subject,
+        html: html,
+        text: text
+      })
+    });
+
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.message || JSON.stringify(data));
+    }
+    return { success: true, messageId: data.id, provider: 'Resend' };
+  }
+
+  // 2. If Brevo API key is available, use Brevo REST API (Port 443 HTTPS - NEVER blocked on Render)
   if (process.env.BREVO_API_KEY) {
     const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_USER;
     const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
