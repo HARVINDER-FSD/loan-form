@@ -51,7 +51,7 @@ const LENDING_PAGES = [
     url: 'https://lendingtreesosinfo4.wixsite.com/website/account-creation',
   },
   {
-    label: 'Quick Advance Cash',
+    label: 'Quick AdvanceCash',
     icon: '📄',
     url: 'https://lendignpages5.vercel.app/',
   },
