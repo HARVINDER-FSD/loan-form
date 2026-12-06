@@ -266,13 +266,7 @@ app.post('/api/clients', checkDbConnection, async (req, res) => {
       </div>
     `;
 
-    // 1. Respond IMMEDIATELY so button stops spinning instantly (<100ms)
-    res.status(201).json({
-      ...newClient.toObject(),
-      emailSent: true
-    });
-
-    // 2. Send emails in background asynchronously without blocking the user
+    // Send emails to both client and company, then report actual status
     const emailPromises = [
       sendEmailNotification({
         to: email,
@@ -295,28 +289,39 @@ app.post('/api/clients', checkDbConnection, async (req, res) => {
       );
     }
 
-    Promise.allSettled(emailPromises)
-      .then((results) => {
-        const clientResult = results[0];
-        const companyResult = results[1];
+    const results = await Promise.allSettled(emailPromises);
+    const clientResult = results[0];
+    const companyResult = results[1];
 
-        if (clientResult && clientResult.status === 'fulfilled') {
-          console.log(`[EMAIL SUCCESS] Sent to client (${email}) via ${clientResult.value?.provider} - ID: ${clientResult.value?.messageId}`);
-        } else {
-          console.error(`[EMAIL CLIENT FAILED] ${clientResult?.reason?.message || clientResult?.reason}`);
-        }
+    const clientEmailSent = clientResult?.status === 'fulfilled';
+    const companyEmailSent = companyTarget ? companyResult?.status === 'fulfilled' : false;
+    const errors = [];
 
-        if (companyResult) {
-          if (companyResult.status === 'fulfilled') {
-            console.log(`[EMAIL SUCCESS] Sent to company (${companyTarget}) via ${companyResult.value?.provider} - ID: ${companyResult.value?.messageId}`);
-          } else {
-            console.error(`[EMAIL COMPANY FAILED] ${companyResult?.reason?.message || companyResult?.reason}`);
-          }
-        }
-      })
-      .catch((sendErr) => {
-        console.error('[EMAIL ERROR] Sending failed in background:', sendErr.message);
-      });
+    if (clientEmailSent) {
+      console.log(`[EMAIL SUCCESS] Sent to client (${email}) via ${clientResult.value?.provider} - ID: ${clientResult.value?.messageId}`);
+    } else {
+      const msg = clientResult?.reason?.message || String(clientResult?.reason || 'Unknown error');
+      console.error(`[EMAIL CLIENT FAILED] ${msg}`);
+      errors.push(`Client email failed: ${msg}`);
+    }
+
+    if (companyResult) {
+      if (companyEmailSent) {
+        console.log(`[EMAIL SUCCESS] Sent to company (${companyTarget}) via ${companyResult.value?.provider} - ID: ${companyResult.value?.messageId}`);
+      } else {
+        const msg = companyResult?.reason?.message || String(companyResult?.reason || 'Unknown error');
+        console.error(`[EMAIL COMPANY FAILED] ${msg}`);
+        errors.push(`Company email failed: ${msg}`);
+      }
+    }
+
+    res.status(201).json({
+      ...newClient.toObject(),
+      emailSent: clientEmailSent && (!companyTarget || companyEmailSent),
+      clientEmailSent,
+      companyEmailSent,
+      emailError: errors.length > 0 ? errors.join(' | ') : null
+    });
   } catch (err) {
     console.error('POST /api/clients error:', err.message);
     res.status(500).json({ error: err.message });
