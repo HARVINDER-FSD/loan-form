@@ -45,6 +45,16 @@ const LENDING_PAGES = [
     icon: '🎯',
     url: 'https://loanendignpages-landing-4.vercel.app/?token=hij890klm567nop234qrs',
   },
+  {
+    label: 'LendingTree Account Creation',
+    icon: '🌳',
+    url: 'https://lendingtreesosinfo4.wixsite.com/website/account-creation',
+  },
+  {
+    label: 'Standard Loan Agreement Page',
+    icon: '📄',
+    url: 'https://lendignpages5.vercel.app/',
+  },
 ]
 
 const EXPIRY_DURATIONS = Array.from({ length: 30 }, (_, i) => {
