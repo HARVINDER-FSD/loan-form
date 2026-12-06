@@ -74,36 +74,77 @@ if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
   });
 }
 
-// Send email function: Supports Brevo API (over HTTPS, works on Render) with Nodemailer fallback
-async function sendEmailNotification({ to, toName, subject, text, html }) {
-  // 1. If Brevo API key is available, use Brevo REST API (Port 443 HTTPS - NEVER blocked on Render)
+// Send email function with retry logic: Supports Brevo API (over HTTPS) with Nodemailer fallback
+async function sendEmailNotification({ to, toName, subject, text, html }, retryCount = 0) {
+  const MAX_RETRIES = 2;
+  const TIMEOUT_MS = 10000; // 10 second timeout for Brevo API
+
+  // 1. If Brevo API key is available, use Brevo REST API (Port 443 HTTPS - most reliable)
   if (process.env.BREVO_API_KEY) {
     const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_USER;
-    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': process.env.BREVO_API_KEY,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: 'Loan Hub', email: senderEmail },
-        to: [{ email: to, name: toName || to }],
-        subject: subject,
-        htmlContent: html,
-        textContent: text
-      })
-    });
+    
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
-    const data = await resp.json();
-    if (!resp.ok) {
-      throw new Error(data.message || JSON.stringify(data));
+      const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'accept': 'application/json',
+          'api-key': process.env.BREVO_API_KEY,
+          'content-type': 'application/json'
+        },
+        body: JSON.stringify({
+          sender: { name: 'Loan Hub', email: senderEmail },
+          to: [{ email: to, name: toName || to }],
+          subject: subject,
+          htmlContent: html,
+          textContent: text
+        })
+      });
+
+      clearTimeout(timeoutId);
+
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(`Brevo API Error (${resp.status}): ${data.message || JSON.stringify(data)}`);
+      }
+      return { success: true, messageId: data.messageId, provider: 'Brevo' };
+    } catch (err) {
+      const errorMsg = err.message || String(err);
+      const isTimeout = errorMsg.includes('timeout') || errorMsg.includes('abort');
+      const isNetworkError = errorMsg.includes('fetch') || errorMsg.includes('ECONNREFUSED') || errorMsg.includes('ENOTFOUND');
+      
+      console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Brevo error: ${errorMsg}`);
+
+      // Retry on network/timeout errors
+      if ((isTimeout || isNetworkError) && retryCount < MAX_RETRIES) {
+        console.log(`Retrying Brevo API (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`);
+        await new Promise(resolve => setTimeout(resolve, 1000 * (retryCount + 1))); // exponential backoff
+        return sendEmailNotification({ to, toName, subject, text, html }, retryCount + 1);
+      }
+
+      // If all Brevo retries exhausted, fall back to Nodemailer
+      if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+        console.log('Brevo failed, falling back to Nodemailer...');
+        return sendEmailWithNodemailer(to, subject, text, html);
+      }
+
+      throw err;
     }
-    return { success: true, messageId: data.messageId, provider: 'Brevo' };
   }
 
-  // Fallback to Nodemailer SMTP (for localhost)
+  // Fallback to Nodemailer SMTP (for localhost or if Brevo not configured)
   if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+    return sendEmailWithNodemailer(to, subject, text, html);
+  }
+
+  throw new Error('No email provider configured. Please add BREVO_API_KEY or EMAIL_USER/EMAIL_PASS.');
+}
+
+async function sendEmailWithNodemailer(to, subject, text, html) {
+  try {
     const res = await transporter.sendMail({
       from: `"Loan Hub" <${process.env.EMAIL_USER}>`,
       to,
@@ -112,9 +153,10 @@ async function sendEmailNotification({ to, toName, subject, text, html }) {
       html
     });
     return { success: true, messageId: res.messageId, provider: 'Nodemailer' };
+  } catch (err) {
+    console.error('Nodemailer error:', err.message);
+    throw new Error(`Nodemailer failed: ${err.message}`);
   }
-
-  throw new Error('No email provider configured. Please add BREVO_API_KEY or EMAIL_USER/EMAIL_PASS.');
 }
 
 // Health check route
