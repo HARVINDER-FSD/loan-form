@@ -1,6 +1,5 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const nodemailer = require('nodemailer');
 const cors = require('cors');
 require('dotenv').config();
 
@@ -43,152 +42,86 @@ const clientSchema = new mongoose.Schema({
 
 const Client = mongoose.model('Client', clientSchema);
 
-// Nodemailer Transporter (Gmail SMTP)
-const transporter = nodemailer.createTransport({
-  host: 'smtp.gmail.com',
-  port: 465,
-  secure: true,
-  family: 4,
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS
-  },
-  tls: {
-    rejectUnauthorized: false
-  },
-  connectionTimeout: 5000,
-  greetingTimeout: 5000,
-  socketTimeout: 10000
-});
-
-// Verify email setup on startup (non-blocking with timeout)
-if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-  // Verify asynchronously with timeout to avoid blocking server startup
-  setTimeout(() => {
-    transporter.verify((err) => {
-      if (err) {
-        console.error('⚠️ Nodemailer verification failed:', err.message);
-      } else {
-        console.log('✅ Nodemailer (Gmail SMTP) verified - primary email provider ready');
-        if (process.env.GOOGLE_SCRIPT_URL) {
-          console.log('✅ Google Apps Script URL detected - fallback provider ready');
-        }
-      }
-    });
-  }, 100); // Start verification after server boots
-  
-  // Log immediately without verification
-  console.log('✅ Nodemailer (Gmail SMTP) configured - primary email provider ready');
-  if (process.env.GOOGLE_SCRIPT_URL) {
-    console.log('✅ Google Apps Script URL detected - fallback provider ready');
-  }
-} else if (process.env.GOOGLE_SCRIPT_URL) {
-  console.log('✅ Google Apps Script URL detected - fallback provider ready (Nodemailer not configured)');
+// Email provider configured
+if (process.env.GOOGLE_SCRIPT_URL) {
+  console.log('✅ Google Apps Script configured - email provider ready');
 } else {
-  console.error('❌ CRITICAL: Neither Nodemailer (EMAIL_USER/EMAIL_PASS) nor Google Apps Script (GOOGLE_SCRIPT_URL) is configured. Email sending will fail!');
+  console.error('❌ CRITICAL: GOOGLE_SCRIPT_URL is not configured in .env file');
 }
 
-// Send email function with retry logic - Nodemailer (SMTP) with Google Apps Script fallback
+// Send email function - Google Apps Script ONLY (no Nodemailer fallback)
 async function sendEmailNotification({ to, toName, subject, text, html }, retryCount = 0) {
   const MAX_RETRIES = 2;
   const TIMEOUT_MS = 15000;
 
-  // 1. Primary: Nodemailer SMTP (Gmail)
-  if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-    try {
-      const info = await transporter.sendMail({
-        from: `"Loan Hub" <${process.env.EMAIL_USER}>`,
-        to: toName ? `"${toName}" <${to}>` : to,
+  if (!process.env.GOOGLE_SCRIPT_URL) {
+    throw new Error('GOOGLE_SCRIPT_URL is not configured in .env file');
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+    const resp = await fetch(process.env.GOOGLE_SCRIPT_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to,
+        toName: toName || '',
         subject,
         text,
-        html
-      });
+        html,
+        secret: process.env.GOOGLE_SCRIPT_SECRET || ''
+      })
+    });
 
-      return { success: true, messageId: info.messageId, provider: 'Nodemailer' };
-    } catch (err) {
-      const errorMsg = err.message || String(err);
-      const isTransient = /timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND/i.test(errorMsg);
-
-      console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Nodemailer error: ${errorMsg}`);
-
-      if (isTransient && retryCount < MAX_RETRIES) {
-        const waitTime = 1000 * (retryCount + 1);
-        console.log(`⏳ Retrying Nodemailer in ${waitTime}ms (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`);
-        await new Promise(resolve => setTimeout(resolve, waitTime));
-        return sendEmailNotification({ to, toName, subject, text, html }, retryCount + 1);
-      }
-
-      console.warn('⚠️ Nodemailer failed. Falling back to Google Apps Script.');
-      // Fall through to Google Apps Script fallback
+    clearTimeout(timeoutId);
+    const rawText = await resp.text();
+    
+    // Check if response is HTML (error page from Google)
+    if (rawText.trim().startsWith('<!DOCTYPE') || rawText.trim().startsWith('<html')) {
+      throw new Error(`Google Apps Script returned HTML error page. Status: ${resp.status}`);
     }
-  }
-
-  // 2. Fallback: Google Apps Script Web App (Port 443 HTTPS)
-  if (process.env.GOOGLE_SCRIPT_URL) {
+    
+    let data;
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-
-      const resp = await fetch(process.env.GOOGLE_SCRIPT_URL, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to,
-          toName: toName || '',
-          subject,
-          text,
-          html,
-          secret: process.env.GOOGLE_SCRIPT_SECRET || ''
-        })
-      });
-
-      clearTimeout(timeoutId);
-      const rawText = await resp.text();
-      
-      // Check if response is HTML (error page from Google)
-      if (rawText.trim().startsWith('<!DOCTYPE') || rawText.trim().startsWith('<html')) {
-        throw new Error(`Google Script returned HTML (possible login/error page). Status: ${resp.status}`);
-      }
-      
-      let data;
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(`Unexpected response from Google Script (${resp.status}): ${rawText.slice(0, 150)}`);
-      }
-
-      if (!resp.ok || data.success === false) {
-        throw new Error(data.error || `Google Script Error (${resp.status})`);
-      }
-
-      return { success: true, messageId: data.messageId || 'apps-script', provider: 'GoogleAppsScript' };
-    } catch (err) {
-      const errorMsg = err.message || String(err);
-      console.error(`[EMAIL FALLBACK] Google Script error: ${errorMsg}`);
-      throw new Error(`Email sending failed - Nodemailer: ${errorMsg}`);
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(`Invalid JSON response from Google Apps Script (${resp.status}): ${rawText.slice(0, 200)}`);
     }
-  }
 
-  throw new Error('Neither Nodemailer (EMAIL_USER/EMAIL_PASS) nor Google Apps Script (GOOGLE_SCRIPT_URL) is configured. Email sending is disabled.');
+    if (!resp.ok || data.success === false) {
+      throw new Error(data.error || `Google Apps Script returned error (${resp.status})`);
+    }
+
+    return { success: true, messageId: data.messageId || 'google-apps-script', provider: 'GoogleAppsScript' };
+  } catch (err) {
+    const errorMsg = err.message || String(err);
+    const isTransient = /timeout|abort|fetch|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|network/i.test(errorMsg);
+    
+    console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Google Apps Script error: ${errorMsg}`);
+
+    if (isTransient && retryCount < MAX_RETRIES) {
+      const waitTime = 1000 * (retryCount + 1);
+      console.log(`⏳ Retrying in ${waitTime}ms (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`);
+      await new Promise(resolve => setTimeout(resolve, waitTime));
+      return sendEmailNotification({ to, toName, subject, text, html }, retryCount + 1);
+    }
+
+    throw new Error(`Email sending failed after ${retryCount + 1} attempts: ${errorMsg}`);
+  }
 }
 
 // Health check route
 app.get('/api/health', (req, res) => {
   const dbStatus = mongoose.connection.readyState === 1 ? 'connected' : 'disconnected';
-  const hasEmailCreds = Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
-  const hasGoogleScript = Boolean(process.env.GOOGLE_SCRIPT_URL);
   res.json({
     status: 'ok',
     database: dbStatus,
     hasMongoUri: Boolean(process.env.MONGODB_URI),
-    hasEmailCreds,
-    hasGoogleScript,
-    emailProvider: hasEmailCreds
-      ? 'Nodemailer (Gmail SMTP - Primary) + Google Apps Script fallback'
-      : hasGoogleScript
-        ? 'Google Apps Script (Fallback only)'
-        : 'None - MISCONFIGURED',
+    hasGoogleScript: Boolean(process.env.GOOGLE_SCRIPT_URL),
+    emailProvider: 'Google Apps Script (HTTPS)',
     lastError: lastDbError
   });
 });
