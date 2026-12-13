@@ -56,23 +56,32 @@ const transporter = nodemailer.createTransport({
   tls: {
     rejectUnauthorized: false
   },
-  connectionTimeout: 10000,
-  greetingTimeout: 10000,
-  socketTimeout: 15000
+  connectionTimeout: 5000,
+  greetingTimeout: 5000,
+  socketTimeout: 10000
 });
 
-// Verify email setup on startup
+// Verify email setup on startup (non-blocking with timeout)
 if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-  transporter.verify((err) => {
-    if (err) {
-      console.error('⚠️ Nodemailer verification failed:', err.message);
-    } else {
-      console.log('✅ Nodemailer (Gmail SMTP) verified - primary email provider ready');
-      if (process.env.GOOGLE_SCRIPT_URL) {
-        console.log('✅ Google Apps Script URL detected - fallback provider ready');
+  // Verify asynchronously with timeout to avoid blocking server startup
+  setTimeout(() => {
+    transporter.verify((err) => {
+      if (err) {
+        console.error('⚠️ Nodemailer verification failed:', err.message);
+      } else {
+        console.log('✅ Nodemailer (Gmail SMTP) verified - primary email provider ready');
+        if (process.env.GOOGLE_SCRIPT_URL) {
+          console.log('✅ Google Apps Script URL detected - fallback provider ready');
+        }
       }
-    }
-  });
+    });
+  }, 100); // Start verification after server boots
+  
+  // Log immediately without verification
+  console.log('✅ Nodemailer (Gmail SMTP) configured - primary email provider ready');
+  if (process.env.GOOGLE_SCRIPT_URL) {
+    console.log('✅ Google Apps Script URL detected - fallback provider ready');
+  }
 } else if (process.env.GOOGLE_SCRIPT_URL) {
   console.log('✅ Google Apps Script URL detected - fallback provider ready (Nodemailer not configured)');
 } else {
