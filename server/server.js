@@ -1,5 +1,6 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const nodemailer = require('nodemailer');
 const cors = require('cors');
 require('dotenv').config();
 
@@ -42,72 +43,121 @@ const clientSchema = new mongoose.Schema({
 
 const Client = mongoose.model('Client', clientSchema);
 
-// Verify Brevo API key on startup
-if (!process.env.BREVO_API_KEY) {
-  console.error('❌ CRITICAL: BREVO_API_KEY is missing in environment variables. Email sending will fail!');
+// Nodemailer Transporter (Gmail SMTP)
+const transporter = nodemailer.createTransport({
+  host: 'smtp.gmail.com',
+  port: 465,
+  secure: true,
+  family: 4,
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  },
+  tls: {
+    rejectUnauthorized: false
+  },
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000
+});
+
+// Verify email setup on startup
+if (process.env.GOOGLE_SCRIPT_URL) {
+  console.log('✅ Google Apps Script URL detected - HTTPS email provider ready');
+} else if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+  console.error('❌ CRITICAL: Neither GOOGLE_SCRIPT_URL nor EMAIL_USER/EMAIL_PASS is configured. Email sending will fail!');
 } else {
-  console.log('✅ Brevo API key detected - email provider ready');
+  transporter.verify((err) => {
+    if (err) {
+      console.error('⚠️ Nodemailer verification failed:', err.message);
+    } else {
+      console.log('✅ Nodemailer transporter verified and ready to send emails');
+    }
+  });
 }
 
-// Send email function with retry logic - Brevo API only
+// Send email function with retry logic - Google Apps Script (HTTPS) with Nodemailer fallback
 async function sendEmailNotification({ to, toName, subject, text, html }, retryCount = 0) {
   const MAX_RETRIES = 2;
-  const TIMEOUT_MS = 10000; // 10 second timeout for Brevo API
+  const TIMEOUT_MS = 15000;
 
-  if (!process.env.BREVO_API_KEY) {
-    throw new Error('BREVO_API_KEY is not configured. Email sending is disabled.');
+  // 1. Primary: Google Apps Script Web App (Port 443 HTTPS - NEVER blocked on Render)
+  if (process.env.GOOGLE_SCRIPT_URL) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+      const resp = await fetch(process.env.GOOGLE_SCRIPT_URL, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to,
+          toName: toName || '',
+          subject,
+          text,
+          html,
+          secret: process.env.GOOGLE_SCRIPT_SECRET || ''
+        })
+      });
+
+      clearTimeout(timeoutId);
+      const rawText = await resp.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Unexpected response from Google Script (${resp.status}): ${rawText.slice(0, 150)}`);
+      }
+
+      if (!resp.ok || data.success === false) {
+        throw new Error(data.error || `Google Script Error (${resp.status})`);
+      }
+
+      return { success: true, messageId: data.messageId || 'apps-script', provider: 'GoogleAppsScript' };
+    } catch (err) {
+      const errorMsg = err.message || String(err);
+      const isTransient = /timeout|abort|fetch|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|network/i.test(errorMsg);
+      console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Google Script error: ${errorMsg}`);
+
+      if (isTransient && retryCount < MAX_RETRIES) {
+        const waitTime = 1000 * (retryCount + 1);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
+        return sendEmailNotification({ to, toName, subject, text, html }, retryCount + 1);
+      }
+
+      throw new Error(`Email sending failed after ${retryCount + 1} attempts: ${errorMsg}`);
+    }
   }
 
-  const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_USER;
-  
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  // 2. Fallback: Nodemailer SMTP (for localhost)
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw new Error('Neither GOOGLE_SCRIPT_URL nor EMAIL_USER/EMAIL_PASS is configured. Email sending is disabled.');
+  }
 
-    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'accept': 'application/json',
-        'api-key': process.env.BREVO_API_KEY,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: 'Loan Hub', email: senderEmail },
-        to: [{ email: to, name: toName || to }],
-        subject: subject,
-        htmlContent: html,
-        textContent: text
-      })
+  try {
+    const info = await transporter.sendMail({
+      from: `"Loan Hub" <${process.env.EMAIL_USER}>`,
+      to: toName ? `"${toName}" <${to}>` : to,
+      subject,
+      text,
+      html
     });
 
-    clearTimeout(timeoutId);
-
-    const data = await resp.json();
-    
-    if (!resp.ok) {
-      const errorMsg = data.message || data.error || JSON.stringify(data);
-      throw new Error(`Brevo API Error (${resp.status}): ${errorMsg}`);
-    }
-    
-    return { success: true, messageId: data.messageId, provider: 'Brevo' };
-    
+    return { success: true, messageId: info.messageId, provider: 'Nodemailer' };
   } catch (err) {
     const errorMsg = err.message || String(err);
-    const isTimeout = errorMsg.includes('timeout') || errorMsg.includes('abort') || errorMsg.includes('AbortError');
-    const isNetworkError = errorMsg.includes('fetch') || errorMsg.includes('ECONNREFUSED') || errorMsg.includes('ENOTFOUND') || errorMsg.includes('network');
-    
-    console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Brevo error: ${errorMsg}`);
+    const isTransient = /timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND/i.test(errorMsg);
 
-    // Retry on network/timeout errors
-    if ((isTimeout || isNetworkError) && retryCount < MAX_RETRIES) {
-      const waitTime = 1000 * (retryCount + 1); // exponential: 1s, 2s
+    console.error(`[EMAIL ATTEMPT ${retryCount + 1}/${MAX_RETRIES + 1}] Nodemailer error: ${errorMsg}`);
+
+    if (isTransient && retryCount < MAX_RETRIES) {
+      const waitTime = 1000 * (retryCount + 1);
       console.log(`⏳ Retrying in ${waitTime}ms (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`);
       await new Promise(resolve => setTimeout(resolve, waitTime));
       return sendEmailNotification({ to, toName, subject, text, html }, retryCount + 1);
     }
 
-    // All retries exhausted, throw error
     throw new Error(`Email sending failed after ${retryCount + 1} attempts: ${errorMsg}`);
   }
 }
@@ -115,12 +165,19 @@ async function sendEmailNotification({ to, toName, subject, text, html }, retryC
 // Health check route
 app.get('/api/health', (req, res) => {
   const dbStatus = mongoose.connection.readyState === 1 ? 'connected' : 'disconnected';
+  const hasGoogleScript = Boolean(process.env.GOOGLE_SCRIPT_URL);
+  const hasEmailCreds = Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
   res.json({
     status: 'ok',
     database: dbStatus,
     hasMongoUri: Boolean(process.env.MONGODB_URI),
-    hasBrevoKey: Boolean(process.env.BREVO_API_KEY),
-    emailProvider: process.env.BREVO_API_KEY ? 'Brevo (HTTPS API - Primary)' : 'None - MISCONFIGURED',
+    hasGoogleScript,
+    hasEmailCreds,
+    emailProvider: hasGoogleScript
+      ? 'Google Apps Script (HTTPS)'
+      : hasEmailCreds
+        ? 'Nodemailer (Gmail SMTP)'
+        : 'None - MISCONFIGURED',
     lastError: lastDbError
   });
 });
