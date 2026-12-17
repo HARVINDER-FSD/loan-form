@@ -28,22 +28,22 @@ const LENDING_PAGES = [
   {
     label: 'Advance America Style Page',
     icon: '🏛️',
-    url: 'https://loanendignpages-landing-1.vercel.app/?token=abc123xyz789def456ghi',
+    url: 'https://loanendignpages-landing-1.vercel.app/',
   },
   {
     label: 'Standard Apply Page',
     icon: '📋',
-    url: 'https://loanendignpages-landing-2.vercel.app/?token=jkl789mno456pqr123stu',
+    url: 'https://loanendignpages-landing-2.vercel.app/',
   },
   {
     label: 'Standard Approve Page',
     icon: '📋',
-    url: 'https://loanendignpages-landing-3.vercel.app/?token=vwx456yza123bcd789efg',
+    url: 'https://loanendignpages-landing-3.vercel.app/',
   },
   {
     label: 'Advance Confirmation Page',
     icon: '🎯',
-    url: 'https://loanendignpages-landing-4.vercel.app/?token=hij890klm567nop234qrs',
+    url: 'https://loanendignpages-landing-4.vercel.app/',
   },
   {
     label: 'LendingTree Account Creation',
@@ -189,9 +189,12 @@ function App() {
     })
 
     const selectedPage = LENDING_PAGES.find((p) => p.label === form.lendingPage)
-    const accessUrl = selectedPage ? selectedPage.url : ''
-    const tokenMatch = accessUrl.match(/[?&]token=([^&]+)/)
-    const token = tokenMatch ? tokenMatch[1] : ''
+    const baseUrl = selectedPage ? selectedPage.url : ''
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
+    const randomValues = new Uint8Array(18)
+    window.crypto.getRandomValues(randomValues)
+    const token = Array.from(randomValues, (v) => chars[v % chars.length]).join('')
+    const accessUrl = baseUrl ? `${baseUrl.replace(/\/?$/, '/')}?token=${token}` : ''
 
     const clientData = {
       name: form.name,
@@ -225,7 +228,7 @@ function App() {
           email: form.email,
           phone: form.phone,
           lendingPage: form.lendingPage,
-          accessUrl: accessUrl,
+          accessUrl: newClient.accessUrl || accessUrl,
           token: newClient.token || token,
           emailSent: newClient.emailSent,
           emailError: newClient.emailError

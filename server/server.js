@@ -1,5 +1,6 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const cors = require('cors');
 require('dotenv').config();
 
@@ -162,11 +163,43 @@ app.get('/api/clients', checkDbConnection, async (req, res) => {
   }
 });
 
+// Generate a unique alphanumeric token and verify uniqueness in MongoDB
+async function generateUniqueToken(length = 18) {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const bytes = crypto.randomBytes(length);
+    let token = '';
+    for (let i = 0; i < length; i++) {
+      token += chars[bytes[i] % chars.length];
+    }
+    const existing = await Client.exists({ token });
+    if (!existing) {
+      return token;
+    }
+  }
+  throw new Error('Failed to generate a unique token. Please try again.');
+}
+
+// Attach or replace the token query parameter on a lending page URL
+function buildAccessUrl(baseUrl, token) {
+  if (!baseUrl) return '';
+  try {
+    const parsed = new URL(baseUrl);
+    parsed.searchParams.set('token', token);
+    return parsed.toString();
+  } catch {
+    const cleanBase = baseUrl.replace(/([?&])token=[^&]*/g, '').replace(/[?&]$/, '');
+    const sep = cleanBase.includes('?') ? '&' : '?';
+    return `${cleanBase}${sep}token=${encodeURIComponent(token)}`;
+  }
+}
+
 // Add new client
 app.post('/api/clients', checkDbConnection, async (req, res) => {
   try {
-    const { name, email, phone, lendingPage, expiryDuration, expires, accessUrl, token } = req.body;
-    const clientToken = token || (accessUrl && accessUrl.includes('token=') ? accessUrl.split('token=')[1].split('&')[0] : '');
+    const { name, email, phone, lendingPage, expiryDuration, expires, accessUrl: rawAccessUrl } = req.body;
+    const clientToken = await generateUniqueToken(18);
+    const accessUrl = buildAccessUrl(rawAccessUrl, clientToken);
 
     const newClient = new Client({
       name,
